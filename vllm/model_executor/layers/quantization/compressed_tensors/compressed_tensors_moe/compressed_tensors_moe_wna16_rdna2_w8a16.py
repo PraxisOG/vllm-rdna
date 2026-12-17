@@ -6,7 +6,8 @@ Uses ``moe_w8a16_gemm_rdna2`` — a single HIP kernel launch per GEMM that
 handles expert routing + INT8 dequant + dot product with atomic output.
 
 Weight format (per expert):
-  - Stored int8 [E, K, N] (no packing)
+  - Checkpoint: offset-binary int8 packed in int32 [E, N, K/4]
+  - Runtime: signed int8 [E, K, N]
   - Scales [E, groups, N] in activation dtype
   - Zero points [E, groups, N] in activation dtype (optional, fp16 zero)
 """
@@ -27,128 +28,44 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16 import (  # noqa: E501
-    CompressedTensorsWNA16MoEMethod,
+    CompressedTensorsWNA16MoEBase,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter
 
 logger = init_logger(__name__)
 
 
-class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEMethod):
-    """W8A16 MoE (INT8 weight + fp16 act) using the fused RDNA2 HIP kernel.
+class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
+    """Use native HIP after the standard compressed-tensors shard loader."""
 
-    Weights are already in the right storage layout at layer load
-    (no nibble packing, no exllama shuffle). apply() dispatches through
-    the fused HIP kernel directly.
-
-    Supports per-channel (group_size == size_n) and per-group
-    (group_size < size_n) quantization, both with optional fp16 zeros.
-    """
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        num_experts: int,
-        hidden_size: int,
-        intermediate_size_per_partition: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        # Override the base class to allocate the correct buffer size.
-        # The base class uses packed_factor = 32 / num_bits = 4 for
-        # num_bits=8, which would store 4 int8 per int32 (4 bytes for
-        # 4 weights). For W8A16 we want one byte per weight, so
-        # packed_factor = 1.
-        extra_weight_attrs.update(
-            {"is_transposed": True, "quant_method": self.strategy}
-        )
-        w13_num_shards = 2 if self.moe.is_act_and_mul else 1
-
-        w13_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size,
-                w13_num_shards * intermediate_size_per_partition,
-                dtype=torch.int8,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w13_weight_packed", w13_weight)
-        set_weight_attrs(w13_weight, extra_weight_attrs)
-
-        w2_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                intermediate_size_per_partition,
-                hidden_size,
-                dtype=torch.int8,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w2_weight_packed", w2_weight)
-        set_weight_attrs(w2_weight, extra_weight_attrs)
-
-        if self.strategy == "channel":
-            num_groups_w2 = num_groups_w13 = 1
-            self.group_size = -1
-        else:
-            num_groups_w13 = hidden_size // self.group_size
-            num_groups_w2 = intermediate_size_per_partition // self.group_size
-
-        w13_scale = torch.nn.Parameter(
-            torch.ones(
-                num_experts,
-                num_groups_w13,
-                w13_num_shards * intermediate_size_per_partition,
-                dtype=params_dtype,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w13_weight_scale", w13_scale)
-        set_weight_attrs(w13_scale, extra_weight_attrs)
-
-        w2_scale = torch.nn.Parameter(
-            torch.ones(
-                num_experts,
-                num_groups_w2,
-                hidden_size,
-                dtype=params_dtype,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w2_weight_scale", w2_scale)
-        set_weight_attrs(w2_scale, extra_weight_attrs)
-        set_weight_attrs(w2_scale, {"load_full_w2": False})
-
-        # g_idx for W8A16 is unused (no actorder). Register empty
-        # buffers so the upstream loader's view()/reshape() calls don't
-        # fail. The fused kernel does not consume g_idx.
-        layer.register_parameter(
-            "w13_weight_g_idx",
-            torch.nn.Parameter(torch.empty(0, dtype=torch.int32), requires_grad=False),
-        )
-        layer.register_parameter(
-            "w2_weight_g_idx",
-            torch.nn.Parameter(torch.empty(0, dtype=torch.int32), requires_grad=False),
-        )
-        layer.register_parameter(
-            "w13_g_idx_sort_indices",
-            torch.nn.Parameter(torch.empty(0, dtype=torch.int32), requires_grad=False),
-        )
-        layer.register_parameter(
-            "w2_g_idx_sort_indices",
-            torch.nn.Parameter(torch.empty(0, dtype=torch.int32), requires_grad=False),
-        )
+    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> None:
+        return None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not self.symmetric or self.num_bits != 8 or self.moe.has_bias:
+            raise ValueError("RDNA2 W8A16 requires symmetric, bias-free INT8 experts")
+        if layer.w13_weight_scale.dtype != torch.float16:
+            raise ValueError("RDNA2 W8A16 requires FP16 activations and scales")
+        for prefix in ("w13", "w2"):
+            name = f"{prefix}_weight_packed"
+            packed = getattr(layer, name)
+            # Each little-endian word contains four consecutive K values.
+            # Flipping bit 7 converts offset binary to two's complement exactly.
+            signed = packed.view(torch.int8).transpose(1, 2).contiguous()
+            signed.bitwise_xor_(-128)
+            replace_parameter(layer, name, signed)
+            scale_name = f"{prefix}_weight_scale"
+            scales = getattr(layer, scale_name).transpose(1, 2).contiguous()
+            replace_parameter(layer, scale_name, scales)
+
         device = layer.w13_weight_packed.device
         act_dtype = layer.w13_weight_scale.dtype
 
         N_gate_up = layer.w13_weight_packed.shape[2]
-        intermediate = N_gate_up // 2
+        intermediate = N_gate_up // 2 if self.moe.is_act_and_mul else N_gate_up
 
         max_decode_tokens = 16
-        top_k = 8
+        top_k = self.moe.experts_per_token
         buf_size = max_decode_tokens * top_k
         layer.rdna2_w1_buf = torch.zeros(
             buf_size,
@@ -177,11 +94,6 @@ class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEMethod)
             layer.activation
             if isinstance(layer.activation, MoEActivation)
             else MoEActivation.from_str(layer.activation)
-        )
-        intermediate_size = (
-            layer.intermediate_size_per_partition
-            if hasattr(layer, "intermediate_size_per_partition")
-            else layer.intermediate_size
         )
         N_gate_up = layer.w13_weight_packed.shape[2]
         intermediate_size = N_gate_up // 2 if activation.is_gated else N_gate_up

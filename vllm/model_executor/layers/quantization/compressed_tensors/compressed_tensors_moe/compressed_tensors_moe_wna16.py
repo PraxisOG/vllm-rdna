@@ -48,13 +48,14 @@ from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 logger = init_logger(__name__)
 
 
-class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
+class CompressedTensorsWNA16MoEBase(CompressedTensorsMoEMethod):
+    """Checkpoint-native allocation shared by packed CT MoE backends."""
+
     def __init__(
         self,
         weight_quant: QuantizationArgs,
         input_quant: QuantizationArgs | None,
         moe: FusedMoEConfig,
-        layer_name: str | None = None,
     ):
         super().__init__(moe)
         self.weight_quant = weight_quant
@@ -69,60 +70,6 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         self.group_size = (
             -1 if weight_quant.group_size is None else weight_quant.group_size
         )
-
-        # Extract quant_type and create weight key for oracle selection
-        self.quant_type = (
-            WNA16_SUPPORTED_TYPES_MAP[self.num_bits]
-            if self.symmetric
-            else WNA16_ZP_SUPPORTED_TYPES_MAP[self.num_bits]
-        )
-
-        if self.num_bits == 4:
-            if self.group_size == 32:
-                scale = kInt4Static32GroupScale
-            else:
-                scale = kInt4StaticGroupScale
-        elif self.num_bits == 8:
-            scale = kInt8StaticGroupScale
-        else:
-            scale = ScaleDesc(
-                dtype=torch.float16,
-                static=True,
-                group_shape=(
-                    GroupShape.PER_CHANNEL
-                    if self.group_size == -1
-                    else GroupShape(row=1, col=self.group_size)
-                ),
-            )
-
-        weight_key = QuantKey(self.quant_type, scale, symmetric=self.symmetric)
-
-        # Select WNA16 MoE backend via oracle.
-        self.wna16_backend, self.experts_cls = select_wna16_moe_backend(
-            config=self.moe,
-            weight_key=weight_key,
-            quant_config=self.weight_quant,
-            may_have_zp=not self.symmetric,
-            may_have_bias=False,
-            allow_tile_padding=True,
-        )
-
-        self.is_marlin = self.wna16_backend in [
-            WNA16MoEBackend.MARLIN,
-            WNA16MoEBackend.BATCHED_MARLIN,
-        ]
-        # CT checkpoints always load in N-first format [E, N, K_packed].
-        # Backend-specific transposition is handled in
-        # convert_to_wna16_moe_kernel_format.
-        self.is_transposed = False
-
-        if self.is_marlin:
-            assert check_moe_marlin_supports_config(
-                self.moe, self.group_size, allow_tile_padding=True
-            )
-        else:
-            # channelwise is not supported by this kernel
-            assert weight_quant.strategy == "group"
 
     def _packed_dim(self, dim: int) -> int:
         return math.ceil(dim * self.num_bits / 32)
@@ -352,6 +299,71 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
 
         layer.a13_scale = None
         layer.a2_scale = None
+
+
+class CompressedTensorsWNA16MoEMethod(CompressedTensorsWNA16MoEBase):
+    def __init__(
+        self,
+        weight_quant: QuantizationArgs,
+        input_quant: QuantizationArgs | None,
+        moe: FusedMoEConfig,
+        layer_name: str | None = None,
+    ):
+        super().__init__(weight_quant, input_quant, moe)
+
+        # Extract quant_type and create weight key for oracle selection
+        self.quant_type = (
+            WNA16_SUPPORTED_TYPES_MAP[self.num_bits]
+            if self.symmetric
+            else WNA16_ZP_SUPPORTED_TYPES_MAP[self.num_bits]
+        )
+
+        if self.num_bits == 4:
+            if self.group_size == 32:
+                scale = kInt4Static32GroupScale
+            else:
+                scale = kInt4StaticGroupScale
+        elif self.num_bits == 8:
+            scale = kInt8StaticGroupScale
+        else:
+            scale = ScaleDesc(
+                dtype=torch.float16,
+                static=True,
+                group_shape=(
+                    GroupShape.PER_CHANNEL
+                    if self.group_size == -1
+                    else GroupShape(row=1, col=self.group_size)
+                ),
+            )
+
+        weight_key = QuantKey(self.quant_type, scale, symmetric=self.symmetric)
+
+        # Select WNA16 MoE backend via oracle.
+        self.wna16_backend, self.experts_cls = select_wna16_moe_backend(
+            config=self.moe,
+            weight_key=weight_key,
+            quant_config=self.weight_quant,
+            may_have_zp=not self.symmetric,
+            may_have_bias=False,
+            allow_tile_padding=True,
+        )
+
+        self.is_marlin = self.wna16_backend in [
+            WNA16MoEBackend.MARLIN,
+            WNA16MoEBackend.BATCHED_MARLIN,
+        ]
+        # CT checkpoints always load in N-first format [E, N, K_packed].
+        # Backend-specific transposition is handled in
+        # convert_to_wna16_moe_kernel_format.
+        self.is_transposed = False
+
+        if self.is_marlin:
+            assert check_moe_marlin_supports_config(
+                self.moe, self.group_size, allow_tile_padding=True
+            )
+        else:
+            # channelwise is not supported by this kernel
+            assert weight_quant.strategy == "group"
 
     def _setup_kernel(self, layer: RoutedExperts):
         assert self.experts_cls is not None

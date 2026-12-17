@@ -17,16 +17,16 @@
 
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/CUDAContext.h>
 
 #include "q_gemm_rdna2_common.cuh"  // dot22_8_f, atomic_add_pk4_f16, epilogue
 #include "ops.h"
-#include "qdq_8_rdna2.cuh"
 
 namespace vllm {
 namespace w8a16_rdna2 {
 
-constexpr int THREADS = 256;
+constexpr int THREADS = 64;
 constexpr int BLOCK_KN_SIZE = 256;
 constexpr int LDS_PAD = 8;
 
@@ -53,167 +53,63 @@ __global__ void moe_w8a16_gemm_kernel(
   const int expert_id = expert_ids[token_block];
   if (expert_id == -1) return;
 
-  // Each thread handles 4 N columns (4 fdot2 calls per inner K-iter).
-  // Grid: 256 threads per block * 4 N cols = 1024 N cols per block.
-  const int offset_n = n_block * THREADS * 4;
-  const int n = offset_n + t * 4;
+  const int n = (n_block * THREADS + t) * 4;
   const int offset_k = k_tile_idx * BLOCK_KN_SIZE;
   const int end_k = min(offset_k + BLOCK_KN_SIZE, size_k);
   const int group_size = size_k / groups;
-  const int K_unroll = 32;  // 4 j-iterations * 8 K-positions each
-
   const int8_t* expert_b = b_q + (int64_t)expert_id * expert_weight_stride;
   const half* expert_scales =
       b_scales + (int64_t)expert_id * expert_scales_stride;
   const half* expert_zeros =
-      (b_zeros != nullptr) ? b_zeros + (int64_t)expert_id * expert_zeros_stride
-                           : nullptr;
+      b_zeros ? b_zeros + (int64_t)expert_id * expert_zeros_stride : nullptr;
 
-  // LDS for activations: pad to avoid bank conflicts when different
-  // M rows read the same K offset.
+  // Stage the whole K tile once. Inactive columns must join this barrier.
   __shared__ half block_a[BLOCK_SIZE_M][BLOCK_KN_SIZE + LDS_PAD];
-
-  // LDS for per-group scale and zero, shared across all threads in
-  // the block. The group index depends only on K position (not on
-  // thread), so all threads can share the same scale/zero for a given
-  // group. MAX_GROUPS_PER_TILE=4 covers the common case where the
-  // inner j-loop's 4 groups (k/gs, (k+8)/gs, (k+16)/gs, (k+24)/gs)
-  // are consecutive. For K-tiles where the group index exceeds 3
-  // (group_size < K_unroll/4 = 8), the inner loop falls back to
-  // inline global loads.
-  constexpr int MAX_GROUPS_PER_TILE = 4;
-  __shared__ half2 sh_lds[MAX_GROUPS_PER_TILE][4];  // [group][N col 0..3]
-  __shared__ half2 zh_lds[MAX_GROUPS_PER_TILE][4];
-
-  float block_c[BLOCK_SIZE_M][4] = {0};
-
-  for (int k = offset_k; k < end_k; k += K_unroll) {
-// Stage activations: [BLOCK_SIZE_M, K_unroll] fp16. All threads
-// participate cooperatively: thread t stages position t in each
-// row. Since THREADS=256 > K_unroll=32, only threads 0..K_unroll-1
-// do useful work for each row; the rest are idle (no-op).
 #pragma unroll
-    for (int m = 0; m < BLOCK_SIZE_M; ++m) {
-      if (t < K_unroll) {
-        const int token_id = sorted_token_ids[token_block * BLOCK_SIZE_M + m];
-        const int row = token_id / top_k;
-        if (row < size_m && (k + t) < end_k) {
-          block_a[m][t] = a[row * size_k + k + t];
-        } else {
-          block_a[m][t] = __float2half_rn(0.0f);
-        }
+  for (int m = 0; m < BLOCK_SIZE_M; ++m) {
+    const int row = sorted_token_ids[token_block * BLOCK_SIZE_M + m] / top_k;
+#pragma unroll
+    for (int i = t; i < BLOCK_KN_SIZE; i += THREADS) {
+      if (offset_k + i < end_k) {
+        block_a[m][i] = row < size_m ? a[(int64_t)row * size_k + offset_k + i]
+                                     : __float2half_rn(0.0f);
       }
     }
+  }
+  __syncthreads();
+  if (n >= size_n) return;
 
-    // Pre-load per-group scale/zero into shared memory (shared across
-    // all threads in the block). The inner j-loop touches groups
-    // g0, g0+1, g0+2, g0+3 where g0 = k / group_size. We pre-load
-    // up to MAX_GROUPS_PER_TILE=4 groups starting at g0. Threads
-    // cooperatively load: thread t handles N cols at positions
-    // offset_n + t (one N col per thread, since MAX_GROUPS_PER_TILE
-    // groups * 4 N cols = 16 N cols need to be loaded but we have
-    // 256 threads, so threads 0..15 do the actual loads, rest idle).
-    // For K-tiles where g0+3 >= groups, the inner loop falls back
-    // to inline global loads (see inner loop below).
-    if (t < MAX_GROUPS_PER_TILE * 4) {
-      const int group_local = t / 4;  // 0..3
-      const int kk = t % 4;           // 0..3
-      const int k_off = k + 8 * group_local;
-      const int group = k_off / group_size;
-      const int n_chunk = n + kk;
-      half scale_v = __float2half_rn(0.0f);
-      half zero_v = __float2half_rn(0.0f);
-      if (k_off < end_k && n_chunk < size_n && group < groups) {
-        scale_v = expert_scales[group * size_n + n_chunk];
-        if (expert_zeros != nullptr) {
-          zero_v = expert_zeros[group * size_n + n_chunk];
-        }
-      }
-      sh_lds[group_local][kk] = __half2half2(scale_v);
-      zh_lds[group_local][kk] = __half2half2(zero_v);
+  float block_c[BLOCK_SIZE_M][4] = {};
+  for (int k = offset_k; k < end_k; k += 8) {
+    // Adjacent threads read adjacent four-byte columns. A scale belongs
+    // to the output column and K group, never to the producing thread.
+    uint32_t rows[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      rows[i] = *reinterpret_cast<const uint32_t*>(
+          expert_b + (int64_t)(k + i) * size_n + n);
     }
-    __syncthreads();
-
-    if (n >= size_n) {
-      __syncthreads();
-      continue;
-    }
-
-    // Inner loop: 4 j-iterations, each processes 4 N cols × 8 K positions
-    for (int j = 0; j < 4; ++j) {
-      const int k_off = k + 8 * j;
-      const int group = k_off / group_size;
-
-      // Load 8 int8 weights (1 N col × 8 K positions) for each of 4 N cols.
-      // For each kk in 0..3, the N col is n + kk; weights are at byte
-      // addresses (k_off, n + kk), (k_off + 1, n + kk), ..., (k_off + 7,
-      // n + kk). Since storage is K-major with N-major within a row
-      // (b_q[expert][k * size_n + n]), the 8 K positions for 1 N col
-      // Gather 8 K positions for 1 N col from K-major INT8 storage.
-      // Storage layout: b_q[expert][k * size_n + n] is at (k, n). The 8 K
-      // positions for N col n+kk at K positions k_off..k_off+7 are at
-      // byte addresses (k_off+i) * size_n + (n+kk) for i=0..7. These are
-      // size_n bytes apart (NOT consecutive), so we must gather 8 bytes
-      // rather than load a single uint64.
-      uint64_t w_packed[4];
+    const int scale_base = (k / group_size) * size_n + n;
 #pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        w_packed[kk] = 0;
-        if (n + kk < size_n) {
+    for (int col = 0; col < 4; ++col) {
+      const half2 scale = __half2half2(expert_scales[scale_base + col]);
+      const half2 zero =
+          __half2half2(expert_zeros ? expert_zeros[scale_base + col]
+                                    : __float2half_rn(0.0f));
+      half2 dq[4];
 #pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const int k_pos = k_off + i;
-            if (k_pos < end_k) {
-              const int8_t byte = expert_b[(int64_t)k_pos * size_n + (n + kk)];
-              w_packed[kk] |= ((uint64_t)(uint8_t)byte) << (i * 8);
-            }
-          }
-        }
+      for (int i = 0; i < 4; ++i) {
+        const int8_t lo = static_cast<int8_t>(rows[2 * i] >> (8 * col));
+        const int8_t hi = static_cast<int8_t>(rows[2 * i + 1] >> (8 * col));
+        const half2 pair = __halves2half2(__int2half_rn(lo), __int2half_rn(hi));
+        dq[i] = __hfma2(pair, scale, zero);
       }
-
-      // Dequant 4 N cols. For groups < MAX_GROUPS_PER_TILE, use the
-      // LDS-resident scale/zero (pre-loaded by threads 0..15 above).
-      // For groups >= MAX_GROUPS_PER_TILE (rare: group_size < 8),
-      // load scale/zero inline from global memory.
-      half2 dq[4][4];
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        half2 sh_v, zh_v;
-        if (group < MAX_GROUPS_PER_TILE) {
-          sh_v = sh_lds[j][kk];
-          zh_v = zh_lds[j][kk];
-        } else {
-          // Inline fallback: load from global memory
-          const int n_chunk = n + kk;
-          half scale_v = __float2half_rn(0.0f);
-          half zero_v = __float2half_rn(0.0f);
-          if (k_off < end_k && n_chunk < size_n && group < groups) {
-            scale_v = expert_scales[group * size_n + n_chunk];
-            if (expert_zeros != nullptr) {
-              zero_v = expert_zeros[group * size_n + n_chunk];
-            }
-          }
-          sh_v = __half2half2(scale_v);
-          zh_v = __half2half2(zero_v);
-        }
-        dequant_8bit_8_fp16(w_packed[kk], sh_v, zh_v, dq[kk]);
-      }
-
-      // Dot each M row against the 4 N cols. dot22_8_f(dq[kk], a_ptr)
-      // issues 4 v_dot2_f32_f16 calls covering 8 K positions for the
-      // single N col stored in dq[kk][0..3]. a_ptr points into block_a
-      // at the 8 K positions for this j-iteration.
-      const half* a_ptr_base = &block_a[0][8 * j];
 #pragma unroll
       for (int m = 0; m < BLOCK_SIZE_M; ++m) {
-        const half* a_ptr = a_ptr_base + m * (BLOCK_KN_SIZE + LDS_PAD);
-        block_c[m][0] += vllm::gptq_rdna2::dot22_8_f(dq[0], a_ptr);
-        block_c[m][1] += vllm::gptq_rdna2::dot22_8_f(dq[1], a_ptr);
-        block_c[m][2] += vllm::gptq_rdna2::dot22_8_f(dq[2], a_ptr);
-        block_c[m][3] += vllm::gptq_rdna2::dot22_8_f(dq[3], a_ptr);
+        block_c[m][col] = vllm::gptq_rdna2::dot22_8_acc(
+            dq, block_a[m] + (k - offset_k), block_c[m][col]);
       }
     }
-    __syncthreads();
   }
 
 // --- Epilogue: apply topk_weight and atomic-add to output ---
@@ -260,6 +156,7 @@ void launch_w8a16_moe(const half* a, half* c, const int8_t* b_q,
       num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k, groups,
       top_k, expert_weight_stride, expert_scales_stride, expert_zeros_stride,
       mul_topk_weight, output_topk);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void dispatch_moe_w8a16(const half* a, half* c, const int8_t* b_q,
@@ -365,6 +262,28 @@ void moe_w8a16_gemm_rdna2(torch::Tensor a, torch::Tensor c,
   TORCH_CHECK(group_size % 8 == 0,
               "moe_w8a16_gemm_rdna2: group_size must be a multiple of 8; got ",
               group_size);
+
+  TORCH_CHECK(top_k > 0 && block_size_m > 0 && output_topk >= 0,
+              "invalid routing dimensions");
+  TORCH_CHECK(b_q_weight.size(1) == size_k && b_scales.size(2) == size_n &&
+                  b_q_weight.size(0) == b_scales.size(0),
+              "inconsistent expert weight and scale shapes");
+  TORCH_CHECK(b_qzeros.numel() == 0 || b_qzeros.sizes() == b_scales.sizes(),
+              "zero point shape must match scales");
+  TORCH_CHECK(a.is_contiguous() && c.is_contiguous() &&
+                  b_q_weight.is_contiguous() && b_scales.is_contiguous() &&
+                  b_qzeros.is_contiguous() && topk_weights.is_contiguous(),
+              "expected contiguous W8A16 inputs");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(b_q_weight.data_ptr()) % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(c.data_ptr()) % 8 == 0,
+              "unaligned W8A16 weights or output");
+  const int64_t routes = a.size(0) * top_k;
+  TORCH_CHECK(c.scalar_type() == torch::kHalf && c.size(1) == size_n &&
+                  c.size(0) * (output_topk ? output_topk : 1) == routes,
+              "invalid W8A16 output shape or dtype");
+  TORCH_CHECK(!mul_topk_weight || topk_weights.numel() == routes,
+              "expected one routing weight per route");
+  if (!routes) return;
 
   int expert_weight_stride = (int)(b_q_weight.size(1) * b_q_weight.size(2));
   int expert_scales_stride = (int)(b_scales.size(1) * b_scales.size(2));

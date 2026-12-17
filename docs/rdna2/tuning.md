@@ -399,6 +399,21 @@ QSA ring alignment requirements remain independent of graph sizes.
 
 ### MoE
 
+For symmetric compressed-tensors W8A16 experts on gfx1030, use
+`--dtype float16` and check the startup log for
+`CompressedTensorsWNA16RDNA2W8A16MoEMethod`. The loader unpacks the
+offset-binary INT8 values once on the device. It keeps one byte per expert
+weight and one FP16 scale per output channel or group. Dense layers, PLE
+embeddings and the KV cache have separate formats. A compressed checkpoint
+can therefore reduce weight memory while vLLM still reserves most VRAM for
+the cache.
+
+Run `pytest -q tests/kernels/quantization/test_rdna2_moe_w8a16.py` after
+rebuilding the ROCm extension. The CPU cases check packed weights and scales.
+The GPU cases also check per-column scale addressing, padding, expert
+parallelism and weighted reduction. Use a nonuniform scale vector when
+testing a new tile layout. Uniform scales can hide incorrect column indices.
+
 | Env | Default | Notes |
 | --- | --- | --- |
 | `VLLM_RDNA2_MOE_FP32_ACCUM` | 0 | 0 = packed-fp16 CAS epilogue (faster). 1 = fp32 scratch: lower rounding error, but the fp32 adds are still made in arrival order, so 1 is **not** deterministic. On Flash-Next TP4, identical sequential requests differ about as much with 1 as with 0 (within-boot KL 0.008–0.020 nats/token, [w4a8-quality-2026-11-04.md](w4a8-quality-2026-11-04.md#nondeterminism-of-identical-requests)). Use `VLLM_RDNA2_MOE_DETERMINISTIC` for reproducible output. |
