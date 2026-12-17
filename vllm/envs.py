@@ -431,6 +431,7 @@ if TYPE_CHECKING:
     VLLM_DECODE_STALL_MAX_OVERHEAD: float | None = None
     VLLM_DECODE_STALL_FIT_ALL: bool | None = None
     VLLM_RDNA2_W4A8_MOE_MIN_TOKENS: int = 384
+    VLLM_RDNA2_W8A16_PREFILL: bool = True
     VLLM_RDNA_MTP_MOE_QUANT: str = "w4a16"
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
@@ -2593,6 +2594,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_RDNA2_W4A8_MOE_MIN_TOKENS", "384") or "384"
+    ),
+    # Use the full-K per-channel W8A16 kernel for large Qwen4 expert batches.
+    "VLLM_RDNA2_W8A16_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_RDNA2_W8A16_PREFILL", "1"))
     ),
     # Load-time quantization for unquantized MTP FP16 MoE experts on RDNA2:
     # "w4a16" (default, symmetric uint4b8 gs=32) or "none" (keep FP16).

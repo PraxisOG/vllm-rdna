@@ -17,6 +17,8 @@ import os
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
@@ -39,6 +41,33 @@ _ROUTE_ZERO = os.environ.get("VLLM_RDNA_MOE_ROUTE_HIP", "1") != "0" and hasattr(
 )
 _ROUTE_ZERO_MAX_ENTRIES = 1024
 _ROUTE_ZERO_MAX_EXPERTS = 1024
+
+
+logger = init_logger(__name__)
+_PREFILL = envs.VLLM_RDNA2_W8A16_PREFILL
+
+
+def _block_size_m(
+    num_tokens: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_size: int,
+    channel_scales: bool,
+    aligned: bool = True,
+) -> int:
+    # Limit the fast path to the tested Qwen4-35B expert geometry. Both
+    # projections must use the same padding and routing metadata.
+    if (
+        _PREFILL
+        and num_tokens >= 512
+        and top_k == 8
+        and (hidden_size, intermediate_size, gate_up_size) == (2048, 512, 1024)
+        and channel_scales
+        and aligned
+    ):
+        return 16
+    return 1 if num_tokens <= 4 else 4
 
 
 class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
@@ -123,7 +152,19 @@ class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
 
         total_tokens = num_tokens * top_k
 
-        block_size_m = 1 if num_tokens <= 4 else 4
+        block_size_m = _block_size_m(
+            num_tokens,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            N_gate_up,
+            layer.w13_weight_scale.shape[1] == layer.w2_weight_scale.shape[1] == 1,
+            # The activation tile uses 16-byte loads. A contiguous view can
+            # still start partway into a storage allocation.
+            aligned=x.storage_offset() % 8 == 0,
+        )
+        if block_size_m == 16:
+            logger.info_once("RDNA2 W8A16 prefill active (16 rows, full K)")
 
         if total_tokens <= layer.rdna2_w1_buf.shape[0]:
             w1_out = layer.rdna2_w1_buf[:total_tokens]

@@ -202,3 +202,63 @@ def test_routed_moe_matches_dense(tokens, monkeypatch):
             torch.testing.assert_close(
                 got.float(), expected, atol=4e-3 * expected.abs().max().item(), rtol=0
             )
+
+
+def test_w8a16_prefill_dispatch(monkeypatch):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_wna16_rdna2_w8a16 as backend,
+    )
+
+    monkeypatch.setattr(backend, "_PREFILL", True)
+    pick = backend._block_size_m
+    assert pick(1, 8, 2048, 512, 1024, True) == 1
+    assert pick(511, 8, 2048, 512, 1024, True) == 4
+    assert pick(512, 8, 2048, 512, 1024, True) == 16
+    assert pick(2048, 8, 2048, 512, 1024, False) == 4
+    assert pick(2048, 8, 2048, 512, 1024, True, aligned=False) == 4
+    assert pick(2048, 8, 2048, 640, 1280, True) == 4
+    monkeypatch.setattr(backend, "_PREFILL", False)
+    assert pick(2048, 8, 2048, 512, 1024, True) == 4
+
+
+@requires_rdna2
+@pytest.mark.parametrize("k,n,down", [(2048, 1024, False), (512, 2048, True)])
+def test_channel_prefill_signed_bytes(k, n, down):
+    """Cover every INT8 code, multiple K tiles, padding and output reduction."""
+    with torch.device("cuda"):
+        routes = 24
+        inputs = routes if down else 3
+        x = torch.zeros((inputs, k), dtype=torch.half)
+        # Include the final K tile and both even and odd byte positions.
+        pos = torch.linspace(0, k - 1, inputs).long()
+        x[torch.arange(inputs), pos] = 1
+        row = torch.arange(k)[:, None]
+        col = torch.arange(n)[None, :]
+        w = ((row * 5 + col) % 256 - 128).to(torch.int8)
+        w = torch.stack([w, w.flip(1)])
+        scale = (2.0 ** (-(col % 4))).half().expand(2, 1, n).contiguous()
+        weights = torch.full((routes,), 0.125, dtype=torch.float32)
+        ids = torch.arange(routes, dtype=torch.int32)
+        pad = torch.full((4,), routes, dtype=torch.int32)
+        sorted_ids = torch.cat((ids[::2], pad, ids[1::2], pad))
+        out = torch.full((3 if down else routes, n), 1.0, dtype=torch.half)
+        ops.moe_w8a16_gemm_rdna2(
+            x,
+            out,
+            w,
+            scale,
+            torch.empty(0),
+            weights if down else torch.empty(0),
+            sorted_ids,
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([32], dtype=torch.int32),
+            1 if down else 8,
+            16,
+            down,
+            output_topk=8 if down else 0,
+        )
+        selected = pos if down else pos.repeat_interleave(8)
+        ref = w[ids.long() % 2, selected].float() * scale[0].float()
+        if down:
+            ref = ref.view(3, 8, n).sum(1) / 8
+        torch.testing.assert_close(out, (ref + 1).half(), rtol=0, atol=0)

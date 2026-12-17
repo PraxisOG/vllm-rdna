@@ -30,6 +30,104 @@ constexpr int THREADS = 64;
 constexpr int BLOCK_KN_SIZE = 256;
 constexpr int LDS_PAD = 8;
 
+// For a large prefill, reuse each dequantized weight across 16 routed
+// rows. Keep the full K sum in FP32 and round once at the epilogue.
+// Each thread owns four consecutive output columns, as in the decode op.
+constexpr int PREFILL_M = 16;
+constexpr int PREFILL_K = 128;
+
+__device__ __forceinline__ half2 signed_byte_pair(uint32_t lo, uint32_t hi,
+                                                  int col) {
+  // Select the same byte from two adjacent K rows. 0x0c inserts zero.
+  // XOR flips the INT8 sign bit and sets the two FP16 exponents, yielding
+  // exactly 1024 + (q + 128). The subtraction is exact for all 256 values.
+  const uint32_t pair =
+      __builtin_amdgcn_perm(hi, lo, 0x0c040c00u + col * 0x00010001u);
+  return __hsub2(__builtin_bit_cast(half2, pair ^ 0x64806480u),
+                 __float2half2_rn(1152.0f));
+}
+
+__global__ __launch_bounds__(THREADS) void channel_prefill_kernel(
+    const half* __restrict__ a, half* __restrict__ c,
+    const int8_t* __restrict__ b_q, const half* __restrict__ scales,
+    const float* __restrict__ topk_w, const int* __restrict__ sorted_ids,
+    const int* __restrict__ expert_ids, const int* __restrict__ padded,
+    int size_m, int size_n, int size_k, int top_k, int output_topk) {
+  const int first = blockIdx.x * PREFILL_M;
+  if (first >= padded[0]) return;
+  const int expert = expert_ids[blockIdx.x];
+  if (expert == -1) return;
+  const int t = threadIdx.x;
+  const int n = (blockIdx.y * THREADS + t) * 4;
+  const int8_t* weights = b_q + (int64_t)expert * size_k * size_n + n;
+  half2 scale[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    scale[j] = __half2half2(scales[(int64_t)expert * size_n + n + j]);
+
+  constexpr int lanes = PREFILL_K / 8;
+  constexpr int rows_per_load = THREADS / lanes;
+  __shared__ __attribute__((aligned(16))) half tile[PREFILL_M][PREFILL_K];
+  const int row = t / lanes;
+  const int col = (t % lanes) * 8;
+  int src[PREFILL_M / rows_per_load];
+#pragma unroll
+  for (int i = 0; i < PREFILL_M / rows_per_load; ++i)
+    src[i] = sorted_ids[first + row + i * rows_per_load] / top_k;
+
+  float acc[PREFILL_M][4] = {};
+  for (int k0 = 0; k0 < size_k; k0 += PREFILL_K) {
+    if (k0) __syncthreads();
+#pragma unroll
+    for (int i = 0; i < PREFILL_M / rows_per_load; ++i) {
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (src[i] < size_m)
+        v = *reinterpret_cast<const uint4*>(a + (int64_t)src[i] * size_k + k0 +
+                                            col);
+      *reinterpret_cast<uint4*>(&tile[row + i * rows_per_load][col]) = v;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int k = 0; k < PREFILL_K; k += 8) {
+      uint32_t w[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        w[i] = *reinterpret_cast<const uint32_t*>(
+            weights + (int64_t)(k0 + k + i) * size_n);
+      half2 dq[4][4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          dq[j][i] =
+              __hmul2(signed_byte_pair(w[2 * i], w[2 * i + 1], j), scale[j]);
+      }
+#pragma unroll
+      for (int m = 0; m < PREFILL_M; ++m) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          acc[m][j] =
+              vllm::gptq_rdna2::dot22_8_acc(dq[j], tile[m] + k, acc[m][j]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < PREFILL_M; ++m) {
+    const int id = sorted_ids[first + m];
+    if (id / top_k >= size_m) continue;
+    if (topk_w) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[m][j] *= topk_w[id];
+    }
+    const int dst = output_topk ? id / output_topk : id;
+    vllm::gptq_rdna2::atomic_add_pk4_f16(
+        c + (int64_t)dst * size_n + n, __floats2half2_rn(acc[m][0], acc[m][1]),
+        __floats2half2_rn(acc[m][2], acc[m][3]));
+  }
+}
+
 template <int BLOCK_SIZE_M>
 __global__ void moe_w8a16_gemm_kernel(
     const half* __restrict__ a,         // [M, K] fp16
@@ -170,6 +268,19 @@ void dispatch_moe_w8a16(const half* a, half* c, const int8_t* b_q,
                         bool mul_topk_weight, int output_topk,
                         cudaStream_t stream) {
   switch (block_size_m) {
+    case PREFILL_M:
+      TORCH_CHECK(groups == 1 && b_zeros == nullptr &&
+                      size_k % PREFILL_K == 0 && size_n % (THREADS * 4) == 0 &&
+                      reinterpret_cast<uintptr_t>(a) % 16 == 0,
+                  "RDNA2 W8A16 prefill needs aligned, symmetric per-channel "
+                  "weights with K divisible by 128 and N divisible by 256");
+      channel_prefill_kernel<<<dim3(num_token_blocks, size_n / (THREADS * 4)),
+                               THREADS, 0, stream>>>(
+          a, c, b_q, b_scales, mul_topk_weight ? topk_w : nullptr,
+          sorted_token_ids, expert_ids, num_tokens_post_padded, size_m, size_n,
+          size_k, top_k, output_topk);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      break;
     case 1:
       launch_w8a16_moe<1>(
           a, c, b_q, b_scales, b_zeros, topk_w, sorted_token_ids, expert_ids,
@@ -201,7 +312,7 @@ void dispatch_moe_w8a16(const half* a, half* c, const int8_t* b_q,
     default:
       TORCH_CHECK(false,
                   "moe_w8a16_gemm_rdna2: block_size_m must be in "
-                  "{1, 2, 4, 8}; got ",
+                  "{1, 2, 4, 8, 16}; got ",
                   block_size_m);
   }
 }
