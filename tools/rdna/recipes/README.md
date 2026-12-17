@@ -108,6 +108,8 @@ port on purpose: only one runs on a given set of cards at a time.
 | `qwen4-35b-hi2-tp2` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 2 x 1 (EP2) | 2 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=2` (`EP=2`), `RDNA_AR=1` (256 KiB), `TUNABLEOP=0`, vision (`vision-cap`, HIP ViT), auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
 | `qwen4-35b-mtp0` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | none | native HIP GDN/QSA/HC/SE + dense HIP prefill GEMM, `RDNA_AR=1` (64 KiB), vision (`vision-cap`), `PLE=bf16` |
 | `qwen4-35b-mtp2` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | MTP=2 | same as `qwen4-35b-mtp0` + MTP=2 (`256 KiB` AR, `GEMV_F16_MAX_M=24`, `LM_HEAD_GEMV_MAX_M=16`) |
+| `qwen4-35b-w8a16-tp4-mtp2` | Qwen4-35B-A3B W8A16 + FP8 PLE | 4 x 1 (EP4) | 4 | 18120 | 65536 | 1 | MTP=2 | Native INT8 experts, GPU-resident FP8 PLE, text and tools. Set `TOKENIZER_DIR` if the HF tokenizer lives outside `$MODEL/tokenizer-compat`. |
+| `qwen4-35b-w8a16-tp4-mtp2-vision` | Qwen4-35B-A3B W8A16 + FP8 PLE | 4 x 1 (EP4) | 4 | 18120 | 262144 | 3 | MTP=2 | Long-context variant with one image per prompt, HIP ViT and 91% GPU memory utilization. |
 
 The three `flashnext-pp3*`, `flashnext-tp4pp2-mtp2` and `flashnext-tp8-mtp2`
 recipes assume cards of 29.98 GiB (V620). The two recipes with `PCI_BUSES` carry

@@ -204,3 +204,43 @@ def test_flashnext_w8a8_mtp4_dynamic_mode_toggles(tmp_path):
     bad = plan(tmp_path, "flashnext-w8a8-mtp4", "MTP_DYNAMIC_MODE=bogus")
     assert bad.returncode != 0
     assert "MTP_DYNAMIC_MODE" in bad.stderr
+
+
+def test_qwen4_w8a16_keeps_ple_on_device_and_uses_hf_tokenizer(tmp_path):
+    import json
+    import shlex
+
+    result = plan(
+        tmp_path,
+        "qwen4-35b-w8a16-tp4-mtp2",
+        "TOKENIZER_DIR=/other/tokenizer-compat",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "export VLLM_RDNA_MTP_MOE_QUANT='none'" in result.stdout
+    assert "export VLLM_RDNA_MOE_ROUTE_HIP='1'" in result.stdout
+    cmd = shlex.split(result.stdout.splitlines()[-1])
+    assert "--trust-remote-code" not in cmd
+    assert cmd[cmd.index("--tokenizer") + 1] == "/other/tokenizer-compat"
+    assert json.loads(cmd[cmd.index("--engram-config") + 1]) == {"cpu_offload": False}
+    spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
+    assert spec["method"] == "mtp" and spec["num_speculative_tokens"] == 2
+    assert cmd[cmd.index("--dtype") + 1] == "float16"
+    assert "--language-model-only" in cmd
+
+
+def test_qwen4_w8a16_vision_plan(tmp_path):
+    import json
+    import shlex
+
+    result = plan(tmp_path, "qwen4-35b-w8a16-tp4-mtp2-vision")
+    assert result.returncode == 0, result.stderr
+    cmd = shlex.split(result.stdout.splitlines()[-1])
+    assert "export VLLM_RDNA_VIT_HIP='1'" in result.stdout
+    assert "--language-model-only" not in cmd
+    assert cmd[cmd.index("--tokenizer") + 1] == "/nonexistent/model/tokenizer-compat"
+    assert cmd[cmd.index("--max-model-len") + 1] == "262144"
+    assert cmd[cmd.index("--max-num-seqs") + 1] == "3"
+    assert json.loads(cmd[cmd.index("--limit-mm-per-prompt") + 1]) == {
+        "image": 1,
+        "video": 0,
+    }
