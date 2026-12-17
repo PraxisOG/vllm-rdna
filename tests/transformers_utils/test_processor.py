@@ -10,6 +10,7 @@ from typing_extensions import Unpack
 
 from vllm.tokenizers import get_tokenizer
 from vllm.transformers_utils.processor import (
+    cached_get_processor_without_dynamic_kwargs,
     get_processor,
     get_processor_kwargs_keys,
     get_processor_kwargs_type,
@@ -93,3 +94,20 @@ def test_processor_reuses_tokenizer_snapshot():
     get_tokenizer(model)
     get_processor(model)
     assert _snapshot_non_weight_files.cache_info().misses == 1
+
+
+def test_explicit_tokenizer_is_used_for_processor_discovery():
+    tokenizer = object()
+    with patch(
+        "vllm.transformers_utils.processor.cached_get_processor",
+        return_value=_ProcWithUnpack(),
+    ) as load:
+        cached_get_processor_without_dynamic_kwargs(
+            "local-model", tokenizer=tokenizer, padding=True, max_pixels=1605632
+        )
+    discovery, final = load.call_args_list
+    assert discovery.kwargs["tokenizer"] is tokenizer
+    assert final.kwargs["tokenizer"] is tokenizer
+    assert "padding" not in discovery.kwargs and "padding" not in final.kwargs
+    assert "max_pixels" not in discovery.kwargs
+    assert final.kwargs["max_pixels"] == 1605632

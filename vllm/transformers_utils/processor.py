@@ -362,12 +362,16 @@ def cached_get_processor_without_dynamic_kwargs(
     processor_cls: type[_P] | tuple[type[_P], ...] = ProcessorMixin,
     **kwargs: Any,
 ) -> _P:
-    # Step 1: use default kwargs to get a temporary processor instance
+    # An explicit tokenizer is a construction dependency even for the
+    # temporary processor. A packed model repository may have no compatible
+    # tokenizer of its own, or its root tokenizer may require remote code.
+    init_kwargs = {"tokenizer": kwargs["tokenizer"]} if "tokenizer" in kwargs else {}
     processor = cached_get_processor(
         processor_name,
         revision=revision,
         trust_remote_code=trust_remote_code,
         processor_cls=processor_cls,  # type: ignore[arg-type]
+        **init_kwargs,
     )
 
     # Step 2: use temporary processor collect dynamic keys
