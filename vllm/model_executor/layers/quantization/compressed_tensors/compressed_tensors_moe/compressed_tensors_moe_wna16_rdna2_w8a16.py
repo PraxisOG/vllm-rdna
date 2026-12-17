@@ -12,10 +12,11 @@ Weight format (per expert):
   - Zero points [E, groups, N] in activation dtype (optional, fp16 zero)
 """
 
+import os
+
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
@@ -32,7 +33,12 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 from vllm.model_executor.utils import replace_parameter
 
-logger = init_logger(__name__)
+# Same router as W4A16. Limits follow route_zero_impl in rdna_fused_glue.cu.
+_ROUTE_ZERO = os.environ.get("VLLM_RDNA_MOE_ROUTE_HIP", "1") != "0" and hasattr(
+    torch.ops._rocm_C, "rdna_moe_route_zero"
+)
+_ROUTE_ZERO_MAX_ENTRIES = 1024
+_ROUTE_ZERO_MAX_EXPERTS = 1024
 
 
 class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
@@ -64,9 +70,9 @@ class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
         N_gate_up = layer.w13_weight_packed.shape[2]
         intermediate = N_gate_up // 2 if self.moe.is_act_and_mul else N_gate_up
 
-        max_decode_tokens = 16
         top_k = self.moe.experts_per_token
-        buf_size = max_decode_tokens * top_k
+        capture_size = getattr(self.moe, "max_capture_size", 0) or 0
+        buf_size = max(16 * top_k, min(capture_size * top_k, _ROUTE_ZERO_MAX_ENTRIES))
         layer.rdna2_w1_buf = torch.zeros(
             buf_size,
             N_gate_up,
@@ -119,19 +125,11 @@ class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
 
         block_size_m = 1 if num_tokens <= 4 else 4
 
-        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids,
-            block_size_m,
-            global_num_experts,
-            expert_map,
-        )
-
         if total_tokens <= layer.rdna2_w1_buf.shape[0]:
             w1_out = layer.rdna2_w1_buf[:total_tokens]
-            w1_out.zero_()
             act_out = layer.rdna2_act_buf[:total_tokens]
         else:
-            w1_out = torch.zeros(
+            w1_out = torch.empty(
                 total_tokens,
                 N_gate_up,
                 dtype=dtype,
@@ -143,6 +141,36 @@ class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
                 dtype=dtype,
                 device=device,
             )
+
+        out = torch.empty(num_tokens, hidden_size, dtype=dtype, device=device)
+        if (
+            _ROUTE_ZERO
+            and 0 < total_tokens <= _ROUTE_ZERO_MAX_ENTRIES
+            and 0 < global_num_experts <= _ROUTE_ZERO_MAX_EXPERTS
+            and dtype == torch.float16
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+            and (
+                expert_map is None
+                or (expert_map.dtype == torch.int32 and expert_map.is_contiguous())
+            )
+        ):
+            # Both projections use atomic adds. Route and clear both outputs
+            # in a single launch, excluding experts assigned to other ranks.
+            routing = ops.rdna_moe_route_zero(
+                topk_ids, block_size_m, global_num_experts, expert_map, w1_out, out
+            )
+        else:
+            routing = moe_align_block_size(
+                topk_ids,
+                block_size_m,
+                global_num_experts,
+                expert_map,
+                ignore_invalid_experts=expert_map is not None,
+            )
+            w1_out.zero_()
+            out.zero_()
+        sorted_token_ids, expert_ids, num_tokens_post_padded = routing
 
         topk_w_float = topk_weights.view(-1).float()
         empty_tw = layer.rdna2_empty_tw
@@ -164,12 +192,6 @@ class CompressedTensorsWNA16RDNA2W8A16MoEMethod(CompressedTensorsWNA16MoEBase):
 
         apply_moe_activation(activation, act_out, w1_out)
 
-        out = torch.zeros(
-            num_tokens,
-            hidden_size,
-            dtype=dtype,
-            device=device,
-        )
         ops.moe_w8a16_gemm_rdna2(
             act_out,
             out,

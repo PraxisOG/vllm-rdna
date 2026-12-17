@@ -19,12 +19,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.platforms import current_platform
 
 
-@pytest.mark.parametrize("group_size", [None, 32])
-def test_load_packed_int8_experts(group_size):
-    """Exercise the CT layout before and after the loader's postprocessing."""
+def _method(group_size, top_k=1):
     moe = FusedMoEConfig(
         num_experts=2,
-        experts_per_token=1,
+        experts_per_token=top_k,
         hidden_dim=128,
         intermediate_size=64,
         num_local_experts=2,
@@ -42,7 +40,13 @@ def test_load_packed_int8_experts(group_size):
         strategy="channel" if group_size is None else "group",
         group_size=group_size,
     )
-    method = CompressedTensorsWNA16RDNA2W8A16MoEMethod(weights, None, moe)
+    return CompressedTensorsWNA16RDNA2W8A16MoEMethod(weights, None, moe)
+
+
+@pytest.mark.parametrize("group_size", [None, 32])
+def test_load_packed_int8_experts(group_size):
+    """Exercise the CT layout before and after the loader's postprocessing."""
+    method = _method(group_size)
     layer = torch.nn.Module()
     method.create_weights(layer, 2, 128, 64, torch.float16)
     expected = {}
@@ -145,3 +149,56 @@ def test_weighted_reduction_with_padded_routes():
             ((base + 5) * 0.25 + (-3 - 14) * 2 * 0.75, (base + 15) * 0.5)
         )
         torch.testing.assert_close(output, expected.half(), rtol=0, atol=0)
+
+
+@requires_rdna2
+@pytest.mark.parametrize("tokens", [1, 13, 513])
+def test_routed_moe_matches_dense(tokens, monkeypatch):
+    """Exercise the full gate, SiLU and down path with remote expert IDs."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_wna16_rdna2_w8a16 as backend,
+    )
+
+    method = _method(None, top_k=2)
+    k, n = 128, 64
+    with torch.device("cuda"):
+        gen = torch.Generator(device="cuda").manual_seed(21)
+        layer = SimpleNamespace(
+            w13_weight_packed=torch.randint(
+                -8, 8, (2, k, 2 * n), dtype=torch.int8, generator=gen
+            ),
+            w13_weight_scale=torch.full((2, 1, 2 * n), 1 / 64, dtype=torch.half),
+            w2_weight_packed=torch.randint(
+                -8, 8, (2, n, k), dtype=torch.int8, generator=gen
+            ),
+            w2_weight_scale=torch.full((2, 1, k), 1 / 32, dtype=torch.half),
+            rdna2_w1_buf=torch.empty((32, 2 * n), dtype=torch.half),
+            rdna2_act_buf=torch.empty((32, n), dtype=torch.half),
+            rdna2_empty_tw=torch.empty(0),
+            expert_map=torch.tensor([1, -1, 0], dtype=torch.int32),
+            global_num_experts=3,
+            activation=MoEActivation.SILU,
+        )
+        x = torch.randn((tokens, k), dtype=torch.half, generator=gen)
+        ids = (torch.arange(tokens * 2, dtype=torch.int32) + 2).view(tokens, 2) % 3
+        weights = torch.tensor([0.25, 0.75]).repeat(tokens, 1)
+        expected = torch.zeros_like(x, dtype=torch.float32)
+        for expert in (0, 1):
+            gate_up = x.float() @ layer.w13_weight_packed[expert].float() / 64
+            gate, up = gate_up.half().chunk(2, dim=-1)
+            act = torch.nn.functional.silu(gate) * up
+            down = act.float() @ layer.w2_weight_packed[expert].float() / 32
+            mask = layer.expert_map[ids.long()] == expert
+            expected += down * (mask * weights).sum(dim=1, keepdim=True)
+
+        for fused in (False, True):
+            if fused and not hasattr(torch.ops._rocm_C, "rdna_moe_route_zero"):
+                continue
+            monkeypatch.setattr(backend, "_ROUTE_ZERO", fused)
+            layer.rdna2_w1_buf.fill_(float("nan"))
+            got = method.apply(layer, x, weights, ids, None, None)
+            torch.testing.assert_close(
+                got.float(), expected, atol=4e-3 * expected.abs().max().item(), rtol=0
+            )
